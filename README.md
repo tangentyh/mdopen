@@ -21,9 +21,23 @@ mdopen notes.md -M lang=zh-CN     # pass any pandoc option through
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```sh
+brew install tangentyh/tap/mdopen
+```
+
+Or tap once and install:
+
+```sh
+brew tap tangentyh/tap
+brew install mdopen
+```
+
 ### From a release tarball
 
-Download `mdopen-<version>.tar.gz` from Releases, unpack, and install:
+Download `mdopen-<version>.tar.gz` from
+[Releases](https://github.com/tangentyh/mdopen/releases), unpack, and install:
 
 ```sh
 tar xzf mdopen-1.0.0.tar.gz
