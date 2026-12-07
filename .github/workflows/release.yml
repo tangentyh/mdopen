@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED="v$(cat VERSION)"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "Tag $TAG does not match VERSION ($EXPECTED)" >&2
+            exit 1
+          fi
+
+      - name: Install pandoc and shellcheck
+        run: |
+          PANDOC_VER=3.6.4
+          curl -fsSL "https://github.com/jgm/pandoc/releases/download/${PANDOC_VER}/pandoc-${PANDOC_VER}-1-amd64.deb" -o /tmp/pandoc.deb
+          sudo dpkg -i /tmp/pandoc.deb
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Lint and test
+        run: |
+          make lint
+          make test
+
+      - name: Build tarball and checksum
+        run: make dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(cat VERSION)"
+          gh release create "v${VER}" \
+            "dist/mdopen-${VER}.tar.gz" \
+            "dist/mdopen-${VER}.tar.gz.sha256" \
+            --title "mdopen v${VER}" \
+            --generate-notes

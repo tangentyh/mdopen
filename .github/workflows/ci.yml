@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pandoc and shellcheck (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          PANDOC_VER=3.6.4
+          curl -fsSL "https://github.com/jgm/pandoc/releases/download/${PANDOC_VER}/pandoc-${PANDOC_VER}-1-amd64.deb" -o /tmp/pandoc.deb
+          sudo dpkg -i /tmp/pandoc.deb
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Install pandoc and shellcheck (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pandoc shellcheck
+
+      - name: Show versions
+        run: |
+          pandoc --version | head -n 2
+          shellcheck --version | head -n 2
+
+      - name: Lint shell scripts
+        run: make lint
+
+      - name: Run tests
+        run: make test
+
+      - name: Build release tarball
+        run: make dist

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html$if(lang)$ lang="$lang$"$else$ lang="en"$endif$>
+<head>
+<meta charset="utf-8" />
+<meta name="generator" content="pandoc $pandoc-version$" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+<title>$pagetitle$</title>
+$if(highlighting-css)$<style>
+$highlighting-css$
+</style>
+$endif$$for(css)$<link rel="stylesheet" href="$css$" />
+$endfor$$if(math)$$math$
+$endif$$for(header-includes)$$header-includes$
+$endfor$</head>
+<body>
+$if(table-of-contents)$
+<nav id="TOC" role="doc-toc"$if(toc-title)$ data-title="$toc-title$"$endif$>
+$table-of-contents$
+</nav>
+$endif$
+<main>
+$body$
+</main>
+</body>
+</html>

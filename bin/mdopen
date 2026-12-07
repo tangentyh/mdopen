@@ -1,0 +1,308 @@
+#!/bin/sh
+# mdopen — render a Markdown file to one self-contained HTML file and open it.
+#
+#   mdopen [options] SRC.md [OUT.html] [pandoc args...]
+#
+# Requires pandoc >= 3.0.
+set -eu
+
+# Pure-POSIX dirname / basename (no external coreutils needed)
+dir_of() {
+  p=$1
+  while [ "${p%/}" != "$p" ] && [ "$p" != / ]; do
+    p=${p%/}
+  done
+  case "$p" in
+    /*/*) printf '%s\n' "${p%/*}" ;;
+    /*)   printf '/\n' ;;
+    */*)  printf '%s\n' "${p%/*}" ;;
+    *)    printf '.\n' ;;
+  esac
+}
+
+base_of() {
+  p=$1
+  while [ "${p%/}" != "$p" ] && [ "$p" != / ]; do
+    p=${p%/}
+  done
+  case "$p" in
+    /) printf '/\n' ;;
+    *) printf '%s\n' "${p##*/}" ;;
+  esac
+}
+
+# Resolve symlinks so mdopen works whether run from a checkout, an install
+# prefix, or through a symlink on PATH.
+real_path() {
+  p=$1
+  case "$p" in
+    */*) ;;
+    *)
+      found=$(command -v -- "$p" 2>/dev/null || true)
+      [ -n "$found" ] && p=$found
+      ;;
+  esac
+  while [ -L "$p" ]; do
+    t=$(readlink "$p")
+    case "$t" in
+      /*) p=$t ;;
+      *)  p=$(dir_of "$p")/$t ;;
+    esac
+  done
+  d=$(CDPATH='' cd -- "$(dir_of "$p")" && pwd)
+  b=$(base_of "$p")
+  case "$d" in
+    /) printf '/%s\n' "$b" ;;
+    *) printf '%s/%s\n' "$d" "$b" ;;
+  esac
+}
+
+SELF=$(real_path "$0")
+SELF_DIR=$(dir_of "$SELF")
+PARENT_DIR=$(dir_of "$SELF_DIR")
+
+if [ -n "${MDOPEN_DATA_DIR:-}" ]; then
+  DATA_DIR=$MDOPEN_DATA_DIR
+elif [ -f "$PARENT_DIR/share/mdopen/doc.yaml" ]; then
+  DATA_DIR=$PARENT_DIR/share/mdopen
+elif [ -f "$SELF_DIR/doc.yaml" ]; then
+  DATA_DIR=$SELF_DIR
+else
+  echo "mdopen: cannot locate doc.yaml (set MDOPEN_DATA_DIR)" >&2
+  exit 1
+fi
+
+read_version() {
+  if [ -f "$DATA_DIR/VERSION" ]; then
+    cat "$DATA_DIR/VERSION"
+  elif [ -f "$PARENT_DIR/VERSION" ]; then
+    cat "$PARENT_DIR/VERSION"
+  else
+    printf 'dev\n'
+  fi
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: mdopen [options] SRC.md [OUT.html] [pandoc args...]
+
+By default, renders to a temp directory and opens the result in the browser.
+Passing OUT.html or -o/--output writes to that path without opening (add
+--open to also open it).
+
+  -o, --output FILE   write HTML to FILE (use '-' for stdout; implies --no-open)
+  --open              open the rendered HTML in the browser (default without -o)
+  --no-open           write SRC.html next to source without opening
+  --no-toc            disable the table of contents sidebar
+  -V, --version       print version and exit
+  -h, --help          print this help and exit
+
+SRC.md may be '-' to read from stdin.
+Extra args are passed through to pandoc, e.g.:
+  mdopen notes.md -M lang=zh-CN -M title="My Doc"
+EOF
+  exit "${1:-2}"
+}
+
+open_mode=auto
+no_toc=0
+have_out=0
+out_arg=
+user_resource_path=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --open) open_mode=1; shift ;;
+    --no-open) open_mode=0; shift ;;
+    --no-toc) no_toc=1; shift ;;
+    -o|--output)
+      [ $# -ge 2 ] || { echo "mdopen: $1 requires an argument" >&2; exit 2; }
+      out_arg=$2; have_out=1; shift 2
+      ;;
+    --output=*)
+      out_arg=${1#--output=}; have_out=1; shift
+      ;;
+    -V|--version)
+      printf 'mdopen %s\n' "$(read_version)"
+      exit 0
+      ;;
+    -h|--help) usage 0 ;;
+    --) shift; break ;;
+    -?*)
+      echo "mdopen: unknown option before input file: $1" >&2
+      usage 2
+      ;;
+    *) break ;;
+  esac
+done
+
+[ $# -ge 1 ] || usage 2
+
+src_arg=$1
+shift
+
+# Optional positional OUT.html immediately after SRC.md
+if [ "$have_out" = 0 ] && [ $# -gt 0 ]; then
+  case "$1" in
+    ''|-*) ;;
+    *)
+      out_arg=$1
+      have_out=1
+      shift
+      ;;
+  esac
+fi
+
+# Inspect remaining args: intercept our own flags (-o/--output, --open,
+# --no-open, --no-toc) before '--' and detect user --resource-path, while
+# preserving exact quoting.
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1))
+  case "$a" in
+    --)
+      while [ "$n" -gt 0 ]; do
+        set -- "$@" "$1"; shift; n=$((n - 1))
+      done
+      ;;
+    --open) open_mode=1 ;;
+    --no-open) open_mode=0 ;;
+    --no-toc) no_toc=1 ;;
+    -o|--output)
+      [ "$n" -gt 0 ] || { echo "mdopen: $a requires an argument" >&2; exit 2; }
+      out_arg=$1; have_out=1; shift; n=$((n - 1))
+      ;;
+    --output=*)
+      out_arg=${a#--output=}; have_out=1
+      ;;
+    --resource-path|--resource-path=*)
+      user_resource_path=1
+      set -- "$@" "$a"
+      ;;
+    *)
+      set -- "$@" "$a"
+      ;;
+  esac
+done
+
+command -v pandoc >/dev/null 2>&1 || {
+  echo "mdopen: pandoc not found — install pandoc >= 3.0 first" >&2
+  exit 127
+}
+
+pandoc_major=$(pandoc --version | sed -n '1s/^pandoc \([0-9][0-9]*\).*/\1/p')
+if [ -n "$pandoc_major" ] && [ "$pandoc_major" -lt 3 ]; then
+  echo "mdopen: pandoc >= 3.0 is required (found $(pandoc --version | sed -n '1p'))" >&2
+  exit 1
+fi
+
+is_stdin=0
+if [ "$src_arg" = - ]; then
+  is_stdin=1
+  src=
+  stem=doc
+else
+  case "$src_arg" in
+    /*) src=$src_arg ;;
+    *)  src=$(pwd)/$src_arg ;;
+  esac
+  if [ ! -r "$src" ] || [ -d "$src" ]; then
+    echo "mdopen: cannot read file: $src_arg" >&2
+    exit 1
+  fi
+  base=$(base_of "$src")
+  case "$base" in
+    *.markdown) stem=${base%.markdown} ;;
+    *.md|*.mdown|*.mkd) stem=${base%.*} ;;
+    *) stem=$base ;;
+  esac
+fi
+
+case "$open_mode" in
+  1) open_after=1 ;;
+  0) open_after=0 ;;
+  auto)
+    if [ "$have_out" = 1 ]; then
+      open_after=0
+    else
+      open_after=1
+    fi
+    ;;
+esac
+
+tmpdir=
+if [ "$have_out" = 1 ]; then
+  if [ "$out_arg" = - ]; then
+    if [ "$open_after" = 1 ]; then
+      echo "mdopen: cannot combine --open with stdout output (-)" >&2
+      exit 2
+    fi
+    out=-
+  else
+    out_dir=$(dir_of "$out_arg")
+    if [ ! -d "$out_dir" ]; then
+      echo "mdopen: output directory does not exist: $out_dir" >&2
+      exit 1
+    fi
+    out_dir_abs=$(CDPATH='' cd -- "$out_dir" && pwd)
+    out_base=$(base_of "$out_arg")
+    case "$out_dir_abs" in
+      /) out=/$out_base ;;
+      *) out=$out_dir_abs/$out_base ;;
+    esac
+  fi
+elif [ "$open_after" = 1 ]; then
+  tmp_root=${TMPDIR:-/tmp}
+  tmp_root=${tmp_root%/}
+  [ -n "$tmp_root" ] || tmp_root=/tmp
+  safe_stem=$(printf '%s' "$stem" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
+  [ -n "$safe_stem" ] || safe_stem=doc
+  tmpdir=$(mktemp -d "$tmp_root/mdopen-${safe_stem}.XXXXXX")
+  out=$tmpdir/$stem.html
+elif [ "$is_stdin" = 1 ]; then
+  echo "mdopen: reading from stdin with --no-open requires -o/--output" >&2
+  exit 2
+else
+  src_dir=$(dir_of "$src")
+  case "$src_dir" in
+    /) out=/$stem.html ;;
+    *) out=$src_dir/$stem.html ;;
+  esac
+fi
+
+# Build pandoc options: prepend defaults, --toc=false, and --resource-path
+# (preserving any extra user pandoc args in "$@").
+if [ "$no_toc" = 1 ]; then
+  set -- --toc=false "$@"
+fi
+
+if [ "$user_resource_path" = 0 ] && [ "$is_stdin" = 0 ]; then
+  src_dir=$(dir_of "$src")
+  set -- "--resource-path=$src_dir:." "$@"
+fi
+
+if [ "$is_stdin" = 1 ]; then
+  if ! pandoc --defaults="$DATA_DIR/doc.yaml" -o "$out" "$@"; then
+    [ -n "$tmpdir" ] && rm -rf "$tmpdir"
+    exit 1
+  fi
+else
+  if ! pandoc "$src" --defaults="$DATA_DIR/doc.yaml" -o "$out" "$@"; then
+    [ -n "$tmpdir" ] && rm -rf "$tmpdir"
+    exit 1
+  fi
+fi
+
+if [ "$open_after" = 1 ]; then
+  if command -v open >/dev/null 2>&1; then
+    open "$out"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$out" >/dev/null 2>&1 &
+  elif command -v wslview >/dev/null 2>&1; then
+    wslview "$out" >/dev/null 2>&1 &
+  else
+    echo "mdopen: no browser opener found — file is at: $out" >&2
+    exit 0
+  fi
+  printf '%s\n' "$out"
+fi

@@ -1,0 +1,12 @@
+# Pandoc defaults: GFM Markdown -> self-contained HTML5 with a TOC sidebar
+from: gfm
+to: html5
+standalone: true
+embed-resources: true
+toc: true
+toc-depth: 3
+template: ${.}/template.html5
+css:
+  - ${.}/doc.css
+filters:
+  - ${.}/doc.lua

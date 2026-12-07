@@ -1,0 +1,348 @@
+:root {
+  color-scheme: light dark;
+
+  --fg: #1a1d21;
+  --fg-heading: #23282e;
+  --fg-dim: #5c6570;
+  --bg: #ffffff;
+  --bg-fade: rgba(255, 255, 255, 0);
+  --bg-alt: #f6f8fa;
+  --border: #e3e8ee;
+  --accent: #b3261e;
+  --link: #0b5cad;
+  --toc-hover: #eaf1f9;
+  --row-hover: #fafcfe;
+  --code-bg: #f2f4f7;
+  --warn-bg: #fff8e6;
+  --warn-border: #e2b93b;
+  --warn-fg: #5a4a20;
+  --scroll-shadow: rgba(0, 0, 0, .11);
+  --scrollbar-thumb: #c8d0d8;
+  --scrollbar-thumb-hover: #a9b4be;
+
+  --sidebar: 272px;
+  --prose: 800px;   /* readable measure for body text (~48 CJK chars) */
+  --wide: 100%;     /* tables take the whole content column */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e2e6ec;
+    --fg-heading: #f0f3f7;
+    --fg-dim: #9aa4b2;
+    --bg: #111418;
+    --bg-fade: rgba(17, 20, 24, 0);
+    --bg-alt: #181c22;
+    --border: #2a313c;
+    --accent: #ef6c60;
+    --link: #6ab0f3;
+    --toc-hover: #1e2836;
+    --row-hover: #161b22;
+    --code-bg: #1e242c;
+    --warn-bg: #262013;
+    --warn-border: #b89228;
+    --warn-fg: #e6d39c;
+    --scroll-shadow: rgba(0, 0, 0, .45);
+    --scrollbar-thumb: #3c4654;
+    --scrollbar-thumb-hover: #526072;
+  }
+
+  /* Legible syntax-highlight tokens on dark backgrounds */
+  code span.kw, code span.cf, code span.im, code span.ot { color: #ff7b72; }
+  code span.bu, code span.fu { color: #d2a8ff; }
+  code span.st, code span.ch, code span.sc, code span.ss, code span.vs { color: #a5d6ff; }
+  code span.co, code span.cv, code span.an, code span.in, code span.wa { color: #8b949e; }
+  code span.dt, code span.cn, code span.at { color: #ffa657; }
+  code span.dv, code span.bn, code span.fl { color: #79c0ff; }
+  code span.va, code span.op { color: #e2e6ec; }
+  code span.pp, code span.do { color: #f0883e; }
+  code span.al, code span.er { color: #ff6b6b; }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+}
+
+/* ---------- sidebar ---------- */
+#TOC {
+  position: fixed;
+  top: 0; left: 0; bottom: 0;
+  width: var(--sidebar);
+  overflow-y: auto;
+  padding: 26px 14px 60px 22px;
+  border-right: 1px solid var(--border);
+  background: var(--bg-alt);
+  font-size: 13px;
+  line-height: 1.45;
+  z-index: 10;
+}
+
+#TOC::before {
+  content: "Contents";
+  display: block;
+  font-weight: 700;
+  font-size: 11px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  margin-bottom: 10px;
+}
+
+:lang(zh) #TOC::before {
+  content: "目录";
+  text-transform: none;
+}
+
+#TOC[data-title]::before {
+  content: attr(data-title);
+  text-transform: none;
+}
+
+#TOC ul { list-style: none; margin: 0; padding-left: 0; }
+#TOC ul ul { padding-left: 11px; }
+#TOC a {
+  display: block;
+  padding: 3px 7px;
+  color: var(--fg-dim);
+  text-decoration: none;
+  border-left: 2px solid transparent;
+  border-radius: 0 4px 4px 0;
+}
+#TOC a:hover { color: var(--link); background: var(--toc-hover); }
+#TOC > ul > li > a { color: var(--fg); font-weight: 600; margin-top: 9px; }
+#TOC ul ul a { font-size: 12.5px; }
+
+/* ---------- content column ---------- */
+main {
+  padding: 0 32px 100px;
+}
+
+#TOC + main {
+  margin-left: var(--sidebar);
+}
+
+/* Everything except wide tables shares one centred prose measure */
+main > :not(.table-wrap) {
+  max-width: var(--prose);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* tables get the full wide column */
+.table-wrap {
+  max-width: var(--wide);
+  margin: 1.5em auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  /* scroll affordance: the opaque covers scroll with the content (local) and
+     hide the shadows when that edge is reached; shadows stay pinned to the
+     edges (scroll). Covers must be listed first so they paint on top. */
+  background-image:
+    linear-gradient(to right, var(--bg) 40%, var(--bg-fade)),
+    linear-gradient(to left, var(--bg) 40%, var(--bg-fade)),
+    linear-gradient(to right, var(--scroll-shadow), transparent),
+    linear-gradient(to left, var(--scroll-shadow), transparent);
+  background-position: 0 0, 100% 0, 0 0, 100% 0;
+  background-repeat: no-repeat;
+  background-size: 40px 100%, 40px 100%, 15px 100%, 15px 100%;
+  background-attachment: local, local, scroll, scroll;
+  scrollbar-width: thin;
+}
+
+.table-wrap::-webkit-scrollbar { height: 9px; }
+.table-wrap::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 5px;
+}
+.table-wrap::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
+
+.table-wrap:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
+/* dense tables (10+ columns) step down one notch for readability */
+table:has(thead th:nth-child(10)) {
+  font-size: 12.5px;
+}
+table:has(thead th:nth-child(10)) th,
+table:has(thead th:nth-child(10)) td { padding: 7px 9px; }
+
+h1 {
+  font-size: 2em;
+  line-height: 1.3;
+  margin: 44px auto 6px;
+  padding-bottom: .35em;
+  border-bottom: 3px solid var(--accent);
+  letter-spacing: -.01em;
+}
+
+h2 {
+  font-size: 1.4em;
+  margin: 2.3em auto .65em;
+  padding-bottom: .3em;
+  border-bottom: 1px solid var(--border);
+  scroll-margin-top: 16px;
+}
+
+h3 { font-size: 1.12em; margin: 1.8em auto .45em; color: var(--fg-heading); scroll-margin-top: 16px; }
+h4 { font-size: 1em; margin: 1.3em auto .4em; scroll-margin-top: 16px; }
+h5, h6 { font-size: .94em; margin: 1.1em auto .35em; color: var(--fg-dim); scroll-margin-top: 16px; }
+
+p { margin: .8em auto; }
+a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+strong { font-weight: 650; }
+
+blockquote {
+  margin: 1.3em auto;
+  padding: .85em 1.1em;
+  background: var(--warn-bg);
+  border-left: 4px solid var(--warn-border);
+  border-radius: 0 6px 6px 0;
+  color: var(--warn-fg);
+  font-size: .94em;
+}
+blockquote p { margin: .3em 0; }
+
+code {
+  font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .875em;
+  background: var(--code-bg);
+  padding: .12em .35em;
+  border-radius: 4px;
+  color: var(--accent);
+  /* only nowrap outside tables — see table rule below */
+  white-space: nowrap;
+}
+
+div.sourceCode {
+  margin: 1.2em auto;
+  overflow: visible;
+}
+
+pre {
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  overflow-x: auto;
+  line-height: 1.55;
+  font-size: 13px;
+}
+div.sourceCode pre { margin: 0; }
+pre code { background: none; padding: 0; color: var(--fg); white-space: pre; }
+
+/* ---------- tables ---------- */
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+thead { background: var(--bg-alt); }
+
+th {
+  text-align: left;
+  font-weight: 650;
+  padding: 9px 11px;
+  border-bottom: 2px solid var(--border);
+  background: var(--bg-alt);
+  /* let headers wrap: nowrap headers were setting a large min-width */
+  white-space: normal;
+  hyphens: auto;
+}
+
+td {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  /* break-word (not anywhere): keeps a sane min-content width so columns
+     don't collapse into 20-line towers; genuinely wide tables scroll instead */
+  overflow-wrap: break-word;
+}
+
+/* inside tables, code must be allowed to wrap or it forces min-width */
+td code, th code {
+  white-space: normal;
+}
+
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--row-hover); }
+
+hr { border: none; border-top: 1px solid var(--border); margin: 2.6em auto; }
+
+ul, ol { margin: .75em auto; padding-left: 1.5em; }
+li { margin: .3em 0; }
+li > ul, li > ol { margin: .2em 0; }
+ul.task-list { list-style: none; padding-left: .2em; }
+ul.task-list input[type="checkbox"] { margin: 0 .45em 0 0; vertical-align: middle; }
+
+img { max-width: 100%; height: auto; }
+figure { margin: 1.4em auto; text-align: center; }
+figcaption { font-size: .875em; color: var(--fg-dim); margin-top: .5em; }
+
+.footnotes {
+  margin-top: 3em;
+  padding-top: 1em;
+  border-top: 1px solid var(--border);
+  font-size: .9em;
+  color: var(--fg-dim);
+}
+.footnotes hr { display: none; }
+
+/* ---------- narrow screens ---------- */
+@media (max-width: 900px) {
+  #TOC {
+    position: static;
+    width: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 40vh;
+  }
+  main, #TOC + main { margin-left: 0; padding: 0 16px 60px; }
+  :root { --prose: 100%; }
+  table { font-size: 12.5px; }
+  th, td { padding: 7px 8px; }
+}
+
+/* ---------- print ---------- */
+@media print {
+  :root {
+    color-scheme: light only;
+    --fg: #1a1d21;
+    --fg-heading: #23282e;
+    --fg-dim: #5c6570;
+    --bg: #ffffff;
+    --bg-alt: #f6f8fa;
+    --border: #e3e8ee;
+    --accent: #b3261e;
+    --link: #1a1d21;
+    --code-bg: #f2f4f7;
+    --warn-bg: #fff8e6;
+    --warn-border: #e2b93b;
+    --warn-fg: #5a4a20;
+    --prose: 100%;
+    --wide: 100%;
+  }
+  #TOC { display: none; }
+  main, #TOC + main { margin: 0; padding: 0; }
+  body { font-size: 10.5pt; }
+  h2, h3 { page-break-after: avoid; }
+  .table-wrap { overflow: visible; border: none; page-break-inside: avoid; background-image: none; }
+  table { font-size: 8.5pt; }
+  pre, blockquote { page-break-inside: avoid; }
+  a { color: var(--fg); }
+}
