@@ -4,13 +4,15 @@ Render GitHub-Flavored Markdown to a single self-contained HTML5 file built for
 long, table-heavy documents: fixed TOC sidebar, readable prose measure (~800px),
 full-width scrollable tables, syntax highlighting, dark mode, and print styles.
 
-Zero JavaScript, zero network requests, and **pandoc ≥ 3.0** is the only
-dependency.
+Zero JavaScript and zero network requests by default, with **pandoc ≥ 3.0** as
+the only dependency. Optional `--watch` mode adds zero-flicker live reload via a
+shared local Python 3 server.
 
 ## Quick start
 
 ```sh
 mdopen notes.md                   # render to a temp dir and open in browser
+mdopen -w notes.md                # open with live reload (reuses one local server)
 cat notes.md | mdopen -           # preview Markdown from stdin
 mdopen --no-open notes.md         # -> notes.html next to the source
 mdopen notes.md out.html          # write to an explicit path (without opening)
@@ -64,7 +66,8 @@ Uninstall with `make uninstall` (passing the same `PREFIX` if customized).
 ## Requirements
 
 - **pandoc ≥ 3.0** (uses `embed-resources: true` and `${.}` relative defaults paths).
-- **POSIX `sh`** (tested on macOS and Linux; no Node, Python, or build step).
+- **POSIX `sh`** (tested on macOS and Linux; no Node or build step).
+- **Python 3.8+** *(optional, stdlib only)* — only required for `-w`/`--watch`.
 
 ## Usage
 
@@ -76,8 +79,10 @@ Passing OUT.html or -o/--output writes to that path without opening (add
 --open to also open it).
 
   -o, --output FILE   write HTML to FILE (use '-' for stdout; implies --no-open)
+  -w, --watch         live-reload on file changes via a shared local server
+      --stop          stop the background watch server and exit
   --open              open the rendered HTML in the browser (default without -o)
-  --no-open           write SRC.html next to source without opening
+  --no-open           write SRC.html next to source without opening (with -w: print URL only)
   --no-toc            disable the table of contents sidebar
   -V, --version       print version and exit
   -h, --help          print this help and exit
@@ -97,6 +102,16 @@ Passing OUT.html or -o/--output writes to that path without opening (add
   without opening. Combine `--open` with an explicit output path
   (`--open notes.md preview.html` or `--open -o preview.html notes.md`) to keep
   the file and open it.
+- **Live reload (`-w` / `--watch`):** `mdopen -w notes.md` starts (or reuses) a
+  single per-user localhost HTTP/SSE server, opens `http://127.0.0.1:<port>/doc/<id>/`,
+  and returns immediately. Multiple `mdopen -w` invocations share that one
+  server; edits patch `<main>` and `#TOC` in place (preserving scroll and table
+  scroll position), referenced local images refresh without re-running pandoc,
+  and unchanged saves are skipped via content hashing. Only documents with open
+  browser tabs are watched, and the server exits automatically after all tabs
+  close (default idle timeout: 5 minutes, configurable via `MDOPEN_WATCH_IDLE`,
+  or stop immediately with `mdopen --stop`). Pass `--no-open` with `-w` to print
+  the URL without launching a browser.
 - **Standard input / output:** Use `-` as the input to read from stdin (opens in
   the browser by default), and `-o -` to write HTML to stdout:
   ```sh
@@ -145,6 +160,7 @@ Passing OUT.html or -o/--output writes to that path without opening (add
 | `share/mdopen/template.html5` | Minimal HTML5 template (`<nav id="TOC">` + `<main>`) |
 | `share/mdopen/doc.lua` | Wraps tables in `.table-wrap`; falls back to first `# H1` for `<title>` |
 | `share/mdopen/doc.css` | Layout, typography, table wrapping, dark mode, and print styles |
+| `share/mdopen/watch.py` | Optional shared localhost HTTP + SSE hot-reload server for `--watch` |
 | `Makefile` | `install`, `uninstall`, `test`, `lint`, `dist`, `clean` |
 
 ## Development

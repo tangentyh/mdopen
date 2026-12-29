@@ -9,7 +9,12 @@ VERSION=$(cat "$REPO/VERSION")
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mdopen-test.XXXXXX")
 TMP=$(CDPATH='' cd -- "$TMP" && pwd)
-trap 'rm -rf "$TMP"' EXIT INT TERM
+export MDOPEN_RUNTIME_DIR="$TMP/runtime"
+cleanup() {
+  "$MDOPEN" --stop >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
 
 # Stub browser opener so tests verify open behavior without launching a browser
 FAKE_BIN="$TMP/fake-bin"
@@ -238,6 +243,260 @@ else
   ok "non-existent output dir exits non-zero"
 fi
 
+if printf '# X\n' | "$MDOPEN" -w - >/dev/null 2>&1; then
+  bad "--watch with stdin (-) should fail"
+else
+  ok "--watch with stdin (-) exits non-zero"
+fi
+
+if "$MDOPEN" -w "$FIXTURES/no-headings.md" -o "$TMP/watch-out.html" >/dev/null 2>&1; then
+  bad "--watch with -o should fail"
+else
+  ok "--watch with -o exits non-zero"
+fi
+
+if "$MDOPEN" -w "$FIXTURES/no-headings.md" "$TMP/watch-out.html" >/dev/null 2>&1; then
+  bad "--watch with positional OUT.html should fail"
+else
+  ok "--watch with positional OUT.html exits non-zero"
+fi
+
+if "$MDOPEN" --stop "$FIXTURES/no-headings.md" >/dev/null 2>&1; then
+  bad "--stop with input file should fail"
+else
+  ok "--stop with input file exits non-zero"
+fi
+
+# 10b. Watch mode: shared server, hot reload, asset refresh, ETag, and --stop
+if command -v python3 >/dev/null 2>&1; then
+  WATCH_DIR="$TMP/watch-docs"
+  mkdir -p "$WATCH_DIR"
+  cp "$FIXTURES/sample.md" "$WATCH_DIR/doc1.md"
+  cp "$FIXTURES/pixel.png" "$WATCH_DIR/pixel.png"
+  cp "$FIXTURES/no-headings.md" "$WATCH_DIR/doc2.md"
+
+  : > "$OPEN_LOG"
+  url1=$("$MDOPEN" -w "$WATCH_DIR/doc1.md")
+  opened1=$(cat "$OPEN_LOG")
+  if [ -n "$url1" ] && [ "$url1" = "$opened1" ]; then
+    ok "--watch opens URL and prints it"
+  else
+    bad "--watch open mismatch (printed='$url1', opened='$opened1')"
+  fi
+
+  : > "$OPEN_LOG"
+  url2=$("$MDOPEN" -w --no-open "$WATCH_DIR/doc2.md")
+  if [ -n "$url2" ] && [ ! -s "$OPEN_LOG" ]; then
+    ok "--watch --no-open prints URL without opening browser"
+  else
+    bad "--watch --no-open failed (url='$url2', log='$(cat "$OPEN_LOG")')"
+  fi
+
+  origin1=${url1%%/doc/*}
+  origin2=${url2%%/doc/*}
+  if [ "$origin1" = "$origin2" ] && [ "$url1" != "$url2" ]; then
+    ok "multiple mdopen -w invocations reuse one server with distinct doc URLs"
+  else
+    bad "server reuse check failed (url1='$url1', url2='$url2')"
+  fi
+
+  url1_again=$("$MDOPEN" -w --no-open "$WATCH_DIR/doc1.md")
+  if [ "$url1_again" = "$url1" ]; then
+    ok "re-watching same file with same options reuses doc URL"
+  else
+    bad "expected same URL on re-watch (got '$url1_again', expected '$url1')"
+  fi
+
+  url1_zh=$("$MDOPEN" -w --no-open "$WATCH_DIR/doc1.md" -M lang=zh-CN)
+  if [ "$url1_zh" != "$url1" ]; then
+    ok "different pandoc options get a distinct watched doc URL"
+  else
+    bad "different pandoc options unexpectedly reused same doc URL"
+  fi
+
+  # End-to-end HTTP, SSE hot reload, no-op save skipping, atomic save, asset reload
+  if python3 - "$url1" "$url1_zh" "$WATCH_DIR/doc1.md" "$WATCH_DIR/pixel.png" "$MDOPEN_RUNTIME_DIR/server.json" <<'PY'
+import json, os, sys, threading, time, urllib.error, urllib.request
+
+url1, url1_zh, doc1_path, img_path, state_file = sys.argv[1:6]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def fetch(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with opener.open(req, timeout=5) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+with open(state_file, "r", encoding="utf-8") as f:
+    st = json.load(f)
+auth = {"Authorization": "Bearer " + st["token"]}
+
+# 1. Initial page HTML, CSS, ETag, local image, traversal block, lang override
+code, hdrs, body = fetch(url1)
+assert code == 200, f"page status {code}"
+text = body.decode("utf-8")
+assert 'id="mdopen-watch"' in text, "missing watch script"
+assert 'href="/_mdopen/doc.css"' in text, "missing rewritten CSS link"
+assert '<div class="table-wrap" tabindex="0">' in text, "missing table-wrap"
+
+code_zh, _, body_zh = fetch(url1_zh)
+assert code_zh == 200 and '<html lang="zh-CN">' in body_zh.decode("utf-8"), "lang override failed"
+
+origin = url1.split("/doc/")[0]
+code_css, hdrs_css, css_body = fetch(origin + "/_mdopen/doc.css")
+assert code_css == 200 and b"#TOC" in css_body, "CSS serve failed"
+etag_css = hdrs_css.get("ETag")
+assert etag_css, "missing CSS ETag"
+code_304, _, _ = fetch(origin + "/_mdopen/doc.css", {"If-None-Match": etag_css})
+assert code_304 == 304, f"expected 304 for CSS, got {code_304}"
+
+code_img, hdrs_img, img_body = fetch(url1 + "pixel.png")
+assert code_img == 200 and img_body.startswith(b"\x89PNG"), "image serve failed"
+code_img_304, _, _ = fetch(url1 + "pixel.png", {"If-None-Match": hdrs_img["ETag"]})
+assert code_img_304 == 304, f"expected 304 for image, got {code_img_304}"
+
+code_trav, _, _ = fetch(url1 + "../server.json")
+assert code_trav == 404, f"path traversal should be 404, got {code_trav}"
+
+# 2. Check render count is still 1 after re-registration (cache hit)
+_, _, st_body = fetch(origin + "/api/status", auth)
+status_info = json.loads(st_body.decode("utf-8"))
+doc1_id = url1.rstrip("/").split("/")[-1]
+doc_stat = [d for d in status_info["docs"] if d["id"] == doc1_id][0]
+assert doc_stat["renders"] == 1, f"expected 1 render (cached), got {doc_stat['renders']}"
+
+# 3. Connect SSE listener in background thread
+events = []
+ev_cond = threading.Condition()
+stop_sse = threading.Event()
+
+def listen_sse():
+    req = urllib.request.Request(url1 + "_events")
+    with opener.open(req, timeout=10) as resp:
+        ev_name = None
+        for raw_line in resp:
+            if stop_sse.is_set():
+                break
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+            if line.startswith("event: "):
+                ev_name = line[7:]
+            elif line.startswith("data: "):
+                payload = json.loads(line[6:])
+                with ev_cond:
+                    events.append((ev_name, payload))
+                    ev_cond.notify_all()
+
+def wait_for(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    with ev_cond:
+        while time.monotonic() < deadline:
+            for item in events:
+                if pred(item):
+                    return item
+            ev_cond.wait(timeout=0.1)
+    raise AssertionError(f"timed out waiting for SSE event; got {events}")
+
+sse_thread = threading.Thread(target=listen_sse, daemon=True)
+sse_thread.start()
+
+wait_for(lambda e: e[0] == "reload" and e[1].get("version") == 1)
+
+# 4. No-op touch (mtime changes, content identical) must NOT trigger pandoc re-render
+os.utime(doc1_path, None)
+time.sleep(0.45)
+_, _, st_body2 = fetch(origin + "/api/status", auth)
+doc_stat2 = [d for d in json.loads(st_body2)["docs"] if d["id"] == doc1_id][0]
+assert doc_stat2["renders"] == 1, f"no-op touch caused unnecessary render: {doc_stat2['renders']}"
+
+# 5. Atomic save (write tmp + replace, like vim) triggers SSE reload v2
+with open(doc1_path, "r", encoding="utf-8") as f:
+    orig = f.read()
+tmp_doc = doc1_path + ".tmp"
+with open(tmp_doc, "w", encoding="utf-8") as f:
+    f.write(orig + "\n\n## Live Reloaded Section\n\nHot update works.\n")
+os.replace(tmp_doc, doc1_path)
+
+wait_for(lambda e: e[0] == "reload" and e[1].get("version") == 2)
+code_raw, _, raw_body = fetch(url1 + "?raw=1&v=2")
+assert code_raw == 200
+raw_text = raw_body.decode("utf-8")
+assert "Live Reloaded Section" in raw_text, "updated content missing in raw HTML"
+assert 'id="mdopen-watch"' not in raw_text, "raw=1 should not include watch script"
+
+# 6. Modifying referenced local image triggers asset event WITHOUT re-running pandoc
+with open(img_path, "ab") as f:
+    f.write(b"\x00")
+wait_for(lambda e: e[0] == "asset" and "pixel.png" in e[1].get("assets", []))
+_, _, st_body3 = fetch(origin + "/api/status", auth)
+doc_stat3 = [d for d in json.loads(st_body3)["docs"] if d["id"] == doc1_id][0]
+assert doc_stat3["renders"] == 2, f"asset change should not invoke pandoc: {doc_stat3['renders']}"
+
+stop_sse.set()
+PY
+  then
+    ok "watch server serves HTML/CSS/images, caches, hot-reloads via SSE, and skips no-op saves"
+  else
+    bad "watch server end-to-end HTTP/SSE verification failed"
+  fi
+
+  # --stop shuts down shared server cleanly
+  "$MDOPEN" --stop
+  if [ ! -e "$MDOPEN_RUNTIME_DIR/server.json" ]; then
+    ok "--stop shuts down shared watch server and cleans state"
+  else
+    bad "--stop left server.json behind"
+  fi
+
+  # Concurrent cold-start race: 3 simultaneous invocations must share one server
+  if python3 - "$MDOPEN" "$WATCH_DIR/doc1.md" "$WATCH_DIR/doc2.md" "$FIXTURES/sample.md" <<'PY'
+import subprocess, sys
+mdopen, f1, f2, f3 = sys.argv[1:5]
+procs = [
+    subprocess.Popen([mdopen, "-w", "--no-open", f], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for f in (f1, f2, f3)
+]
+urls = []
+for p in procs:
+    out, err = p.communicate(timeout=10)
+    assert p.returncode == 0, f"failed: {err}"
+    urls.append(out.strip())
+origins = {u.split("/doc/")[0] for u in urls}
+assert len(origins) == 1, f"expected 1 shared server, got {origins}"
+assert len(set(urls)) == 3, f"expected 3 distinct doc URLs, got {urls}"
+PY
+  then
+    ok "concurrent cold-start invocations share a single watch server"
+  else
+    bad "concurrent cold-start invocations failed to share one server"
+  fi
+  "$MDOPEN" --stop
+
+  # Auto-shutdown after MDOPEN_WATCH_IDLE elapses with no open tabs
+  MDOPEN_WATCH_IDLE=0.5 "$MDOPEN" -w --no-open "$WATCH_DIR/doc2.md" >/dev/null
+  if [ -f "$MDOPEN_RUNTIME_DIR/server.json" ]; then
+    ok "watch server starts with custom MDOPEN_WATCH_IDLE"
+  else
+    bad "watch server did not create server.json"
+  fi
+  if python3 - "$MDOPEN_RUNTIME_DIR/server.json" <<'PY'
+import os, sys, time
+state = sys.argv[1]
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if not os.path.exists(state):
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
+PY
+  then
+    ok "watch server auto-exits cleanly after idle timeout"
+  else
+    bad "watch server did not auto-exit after idle timeout"
+  fi
+fi
+
 # 11. make install + standalone installed invocation + make uninstall
 STAGE="$TMP/stage"
 make -C "$REPO" install DESTDIR="$STAGE" PREFIX=/usr/local >/dev/null
@@ -249,6 +508,11 @@ if [ "$inst_ver" = "mdopen $VERSION" ]; then
   ok "installed mdopen reports VERSION ($VERSION)"
 else
   bad "installed mdopen --version mismatch: $inst_ver"
+fi
+if [ -f "$STAGE/usr/local/share/mdopen/watch.py" ]; then
+  ok "make install installs watch.py"
+else
+  bad "make install did not install watch.py"
 fi
 make -C "$REPO" uninstall DESTDIR="$STAGE" PREFIX=/usr/local >/dev/null
 if [ ! -e "$STAGE/usr/local/bin/mdopen" ] && [ ! -e "$STAGE/usr/local/share/mdopen" ]; then

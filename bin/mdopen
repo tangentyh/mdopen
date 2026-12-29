@@ -91,8 +91,10 @@ Passing OUT.html or -o/--output writes to that path without opening (add
 --open to also open it).
 
   -o, --output FILE   write HTML to FILE (use '-' for stdout; implies --no-open)
+  -w, --watch         live-reload on file changes via a shared local server
+      --stop          stop the background watch server and exit
   --open              open the rendered HTML in the browser (default without -o)
-  --no-open           write SRC.html next to source without opening
+  --no-open           write SRC.html next to source without opening (with -w: print URL only)
   --no-toc            disable the table of contents sidebar
   -V, --version       print version and exit
   -h, --help          print this help and exit
@@ -106,6 +108,8 @@ EOF
 
 open_mode=auto
 no_toc=0
+watch_mode=0
+stop_server=0
 have_out=0
 out_arg=
 user_resource_path=0
@@ -115,6 +119,8 @@ while [ $# -gt 0 ]; do
     --open) open_mode=1; shift ;;
     --no-open) open_mode=0; shift ;;
     --no-toc) no_toc=1; shift ;;
+    -w|--watch) watch_mode=1; shift ;;
+    --stop) stop_server=1; shift ;;
     -o|--output)
       [ $# -ge 2 ] || { echo "mdopen: $1 requires an argument" >&2; exit 2; }
       out_arg=$2; have_out=1; shift 2
@@ -136,6 +142,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$stop_server" = 1 ]; then
+  if [ $# -gt 0 ]; then
+    echo "mdopen: --stop does not accept an input file" >&2
+    exit 2
+  fi
+  command -v python3 >/dev/null 2>&1 || exit 0
+  if [ -f "$DATA_DIR/watch.py" ]; then
+    python3 -B "$DATA_DIR/watch.py" --stop
+  fi
+  exit 0
+fi
+
 [ $# -ge 1 ] || usage 2
 
 src_arg=$1
@@ -153,9 +171,9 @@ if [ "$have_out" = 0 ] && [ $# -gt 0 ]; then
   esac
 fi
 
-# Inspect remaining args: intercept our own flags (-o/--output, --open,
-# --no-open, --no-toc) before '--' and detect user --resource-path, while
-# preserving exact quoting.
+# Inspect remaining args: intercept our own flags (-o/--output, -w/--watch,
+# --open, --no-open, --no-toc) before '--' and detect user --resource-path,
+# while preserving exact quoting.
 n=$#
 while [ "$n" -gt 0 ]; do
   a=$1; shift; n=$((n - 1))
@@ -168,6 +186,7 @@ while [ "$n" -gt 0 ]; do
     --open) open_mode=1 ;;
     --no-open) open_mode=0 ;;
     --no-toc) no_toc=1 ;;
+    -w|--watch) watch_mode=1 ;;
     -o|--output)
       [ "$n" -gt 0 ] || { echo "mdopen: $a requires an argument" >&2; exit 2; }
       out_arg=$1; have_out=1; shift; n=$((n - 1))
@@ -229,6 +248,57 @@ case "$open_mode" in
     fi
     ;;
 esac
+
+if [ "$watch_mode" = 1 ]; then
+  if [ "$is_stdin" = 1 ]; then
+    echo "mdopen: cannot combine --watch with stdin (-)" >&2
+    exit 2
+  fi
+  if [ "$have_out" = 1 ]; then
+    echo "mdopen: cannot combine --watch with -o/--output" >&2
+    exit 2
+  fi
+  command -v python3 >/dev/null 2>&1 || {
+    echo "mdopen: python3 not found — python3 is required for --watch" >&2
+    exit 127
+  }
+  if [ ! -f "$DATA_DIR/watch.py" ]; then
+    echo "mdopen: cannot locate watch.py in $DATA_DIR" >&2
+    exit 1
+  fi
+
+  ver=$(read_version)
+  if [ "$no_toc" = 1 ]; then
+    watch_url=$(python3 -B "$DATA_DIR/watch.py" \
+      --data-dir "$DATA_DIR" \
+      --version "$ver" \
+      --src "$src" \
+      --cwd "$(pwd)" \
+      --no-toc \
+      -- "$@")
+  else
+    watch_url=$(python3 -B "$DATA_DIR/watch.py" \
+      --data-dir "$DATA_DIR" \
+      --version "$ver" \
+      --src "$src" \
+      --cwd "$(pwd)" \
+      -- "$@")
+  fi
+
+  if [ "$open_after" = 1 ]; then
+    if command -v open >/dev/null 2>&1; then
+      open "$watch_url"
+    elif command -v xdg-open >/dev/null 2>&1; then
+      xdg-open "$watch_url" >/dev/null 2>&1 &
+    elif command -v wslview >/dev/null 2>&1; then
+      wslview "$watch_url" >/dev/null 2>&1 &
+    else
+      echo "mdopen: no browser opener found — URL is: $watch_url" >&2
+    fi
+  fi
+  printf '%s\n' "$watch_url"
+  exit 0
+fi
 
 tmpdir=
 if [ "$have_out" = 1 ]; then

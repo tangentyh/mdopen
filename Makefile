@@ -7,7 +7,7 @@ DIST_NAME := mdopen-$(VERSION)
 DIST_DIR := dist
 TARBALL := $(DIST_DIR)/$(DIST_NAME).tar.gz
 
-ASSETS := doc.yaml template.html5 doc.lua doc.css
+ASSETS := doc.yaml template.html5 doc.lua doc.css watch.py
 
 .PHONY: install uninstall test lint dist clean
 
@@ -28,6 +28,7 @@ test:
 
 lint:
 	shellcheck bin/mdopen test/run.sh
+	python3 -B -c "import ast; ast.parse(open('share/mdopen/watch.py', encoding='utf-8').read())"
 
 dist:
 	@mkdir -p "$(DIST_DIR)"
