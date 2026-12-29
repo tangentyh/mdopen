@@ -27,7 +27,7 @@ DEBOUNCE_DELAY = 0.08       # seconds to coalesce rapid editor writes
 KEEPALIVE_INTERVAL = 15.0   # seconds between SSE keepalive comments
 INITIAL_WATCH_GRACE = 30.0  # seconds to watch a newly registered doc before tab connects
 DEFAULT_IDLE_TIMEOUT = 300.0
-STARTUP_TIMEOUT = 5.0
+STARTUP_TIMEOUT = 10.0
 PANDOC_TIMEOUT = 30.0
 
 IMG_SRC_RE = None
@@ -726,6 +726,7 @@ def _create_http_server(state):
     import mimetypes
     import select
     import socket
+    import socketserver
     import urllib.parse
 
     class WatchHTTPServer(http.server.ThreadingHTTPServer):
@@ -735,6 +736,14 @@ def _create_http_server(state):
         def __init__(self, server_address, handler_cls, srv_state):
             self.state = srv_state
             super().__init__(server_address, handler_cls)
+
+        def server_bind(self):
+            # Bypass http.server.HTTPServer.server_bind()'s socket.getfqdn()
+            # reverse DNS lookup, which can block for 5+ seconds on macOS.
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = host
+            self.server_port = port
 
     class WatchHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1113,25 +1122,52 @@ def ensure_daemon(state_dir, data_dir, version):
                 "--version", version,
                 "--idle-timeout", str(idle_timeout),
             ]
-            with open(os.devnull, "rb") as devnull_r, open(os.devnull, "wb") as devnull_w:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=devnull_r,
-                    stdout=devnull_w,
-                    stderr=devnull_w,
-                    start_new_session=True,
-                    close_fds=True,
-                )
+            log_file = os.path.join(state_dir, "server.log")
+            log_fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with open(os.devnull, "rb") as devnull_r, open(os.devnull, "wb") as devnull_w:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=devnull_r,
+                        stdout=devnull_w,
+                        stderr=log_fd,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+            finally:
+                os.close(log_fd)
+
+            def _read_startup_log():
+                try:
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                        msg = f.read(1024).strip()
+                    return (": " + msg) if msg else ""
+                except OSError:
+                    return ""
 
             deadline = time.monotonic() + STARTUP_TIMEOUT
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    raise RuntimeError("watch server exited prematurely (code %d)" % proc.returncode)
+                    raise RuntimeError(
+                        "watch server exited prematurely (code %d)%s"
+                        % (proc.returncode, _read_startup_log())
+                    )
                 info = read_state(state_file)
                 if info and info.get("pid") == proc.pid and daemon_alive(info):
                     return info
                 time.sleep(0.03)
-            raise RuntimeError("timed out waiting for watch server to start")
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            raise RuntimeError(
+                "timed out waiting for watch server to start%s" % _read_startup_log()
+            )
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -1167,6 +1203,7 @@ def run_daemon(args):
         "data_dir": args.data_dir,
     })
 
+    state.last_active_time = time.monotonic()
     watcher = threading.Thread(target=state.watcher_loop, daemon=True)
     watcher.start()
 

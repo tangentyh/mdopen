@@ -458,10 +458,16 @@ procs = [
     for f in (f1, f2, f3)
 ]
 urls = []
-for p in procs:
-    out, err = p.communicate(timeout=10)
-    assert p.returncode == 0, f"failed: {err}"
-    urls.append(out.strip())
+try:
+    for p in procs:
+        out, err = p.communicate(timeout=15)
+        assert p.returncode == 0, f"failed: {err}"
+        urls.append(out.strip())
+finally:
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
 origins = {u.split("/doc/")[0] for u in urls}
 assert len(origins) == 1, f"expected 1 shared server, got {origins}"
 assert len(set(urls)) == 3, f"expected 3 distinct doc URLs, got {urls}"
@@ -474,7 +480,7 @@ PY
   "$MDOPEN" --stop
 
   # Auto-shutdown after MDOPEN_WATCH_IDLE elapses with no open tabs
-  MDOPEN_WATCH_IDLE=0.5 "$MDOPEN" -w --no-open "$WATCH_DIR/doc2.md" >/dev/null
+  MDOPEN_WATCH_IDLE=1.0 "$MDOPEN" -w --no-open "$WATCH_DIR/doc2.md" >/dev/null
   if [ -f "$MDOPEN_RUNTIME_DIR/server.json" ]; then
     ok "watch server starts with custom MDOPEN_WATCH_IDLE"
   else
@@ -483,7 +489,7 @@ PY
   if python3 - "$MDOPEN_RUNTIME_DIR/server.json" <<'PY'
 import os, sys, time
 state = sys.argv[1]
-deadline = time.monotonic() + 5.0
+deadline = time.monotonic() + 8.0
 while time.monotonic() < deadline:
     if not os.path.exists(state):
         sys.exit(0)
