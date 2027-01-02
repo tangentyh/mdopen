@@ -80,6 +80,7 @@ Passing OUT.html or -o/--output writes to that path without opening (add
 
   -o, --output FILE   write HTML to FILE (use '-' for stdout; implies --no-open)
   -w, --watch         live-reload on file changes via a shared local server
+  -s, --start         start (or restore) the background watch server and exit
       --stop          stop the background watch server and exit
   --open              open the rendered HTML in the browser (default without -o)
   --no-open           write SRC.html next to source without opening (with -w: print URL only)
@@ -103,13 +104,22 @@ Passing OUT.html or -o/--output writes to that path without opening (add
   (`--open notes.md preview.html` or `--open -o preview.html notes.md`) to keep
   the file and open it.
 - **Live reload (`-w` / `--watch`):** `mdopen -w notes.md` starts (or reuses) a
-  single per-user localhost HTTP/SSE server, opens `http://127.0.0.1:<port>/doc/<id>/`,
-  and returns immediately. Multiple `mdopen -w` invocations share that one
-  server; edits patch `<main>` and `#TOC` in place (preserving scroll and table
-  scroll position), referenced local images refresh without re-running pandoc,
-  and unchanged saves are skipped via content hashing. Only documents with open
-  browser tabs are watched, and the server exits automatically after all tabs
-  close (default idle timeout: 5 minutes, configurable via `MDOPEN_WATCH_IDLE`,
+  single per-user localhost HTTP/SSE server on a stable preferred port
+  (configurable via `MDOPEN_WATCH_PORT`, falling back to an ephemeral port if
+  busy), opens `http://127.0.0.1:<port>/doc/<id>/`, and returns immediately.
+  Multiple `mdopen -w` invocations share that one server; edits patch `<main>`
+  and `#TOC` in place (preserving scroll and table scroll position), referenced
+  local images refresh without re-running pandoc, and unchanged saves are
+  skipped via content hashing. Document IDs and registrations are persisted
+  (under `$XDG_STATE_HOME/mdopen` / `~/.local/state/mdopen`, or
+  `MDOPEN_STATE_DIR`) and lazily restored on restart, so existing browser tabs
+  keep the same URL across restarts, upgrades, and reboots once the server is
+  started again (with `mdopen -s` / `mdopen --start` or any `mdopen -w`). Open
+  tabs reconnect automatically on wake/visibility change
+  and show a dismissible status pill if the server is stopped. Only documents
+  with open browser tabs are watched, and the server exits automatically after
+  all tabs close (default idle timeout: 5 minutes with sleep/wake grace,
+  configurable via `MDOPEN_WATCH_IDLE`, set `MDOPEN_WATCH_IDLE=0` to disable,
   or stop immediately with `mdopen --stop`). Pass `--no-open` with `-w` to print
   the URL without launching a browser.
 - **Standard input / output:** Use `-` as the input to read from stdin (opens in

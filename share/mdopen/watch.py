@@ -22,11 +22,15 @@ import subprocess
 import sys
 import time
 
-POLL_INTERVAL = 0.15        # seconds between stat() polls for active docs
-DEBOUNCE_DELAY = 0.08       # seconds to coalesce rapid editor writes
-KEEPALIVE_INTERVAL = 15.0   # seconds between SSE keepalive comments
-INITIAL_WATCH_GRACE = 30.0  # seconds to watch a newly registered doc before tab connects
-DEFAULT_IDLE_TIMEOUT = 300.0
+POLL_INTERVAL = 0.15            # seconds between stat() polls for active docs
+DEBOUNCE_DELAY = 0.08           # seconds to coalesce rapid editor writes
+KEEPALIVE_INTERVAL = 15.0       # seconds between SSE keepalive comments
+INITIAL_WATCH_GRACE = 30.0      # seconds to watch a newly registered doc before tab connects
+DEFAULT_IDLE_TIMEOUT = 300.0    # 5 minutes; set MDOPEN_WATCH_IDLE=0 to disable
+SLEEP_JUMP_THRESHOLD = 30.0     # wall/monotonic jump indicating system sleep/wake
+DEFAULT_PORT_BASE = 18400       # deterministic per-user preferred port base
+DEFAULT_PORT_SPAN = 1000
+MAX_REGISTRY_DOCS = 200
 STARTUP_TIMEOUT = 10.0
 PANDOC_TIMEOUT = 30.0
 
@@ -36,8 +40,17 @@ CLIENT_SCRIPT = r"""<script id="mdopen-watch">
 (() => {
   const docBase = __DOC_BASE__;
   let version = __VERSION__;
+  let serverGen = __SERVER_GEN__;
   let inFlight = false;
-  let pendingVersion = 0;
+  let pendingTarget = null;
+  let es = null;
+  let connected = false;
+  let unloading = false;
+  let statusDismissed = false;
+  let retryTimer = null;
+  let badgeTimer = null;
+  let retryDelay = 2000;
+  let hiddenAt = 0;
 
   function showError(msg) {
     let el = document.getElementById('mdopen-error');
@@ -60,6 +73,76 @@ CLIENT_SCRIPT = r"""<script id="mdopen-watch">
   function clearError() {
     const el = document.getElementById('mdopen-error');
     if (el) el.remove();
+  }
+
+  function showDisconnected() {
+    if (statusDismissed || unloading) return;
+    if (document.getElementById('mdopen-status')) return;
+    const el = document.createElement('div');
+    el.id = 'mdopen-status';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = [
+      'position:fixed', 'bottom:14px', 'right:14px', 'z-index:9998',
+      'display:flex', 'align-items:center', 'gap:8px',
+      'padding:6px 10px 6px 12px', 'border-radius:999px',
+      'background:rgba(28,28,30,.92)', 'color:#f2f2f7',
+      'border:1px solid rgba(255,255,255,.14)',
+      'font:12px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+      'box-shadow:0 4px 14px rgba(0,0,0,.24)'
+    ].join(';');
+
+    const dot = document.createElement('span');
+    dot.style.cssText = 'width:7px;height:7px;border-radius:50%;background:#f59e0b;flex:none';
+    const label = document.createElement('span');
+    label.textContent = 'Live reload paused';
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.textContent = 'Retry';
+    retryBtn.style.cssText = [
+      'background:rgba(255,255,255,.14)', 'color:#fff', 'border:0',
+      'border-radius:999px', 'padding:2px 8px', 'font:inherit', 'cursor:pointer'
+    ].join(';');
+    retryBtn.addEventListener('click', () => {
+      retryDelay = 2000;
+      connect();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '\u00d7';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.style.cssText = [
+      'background:transparent', 'color:rgba(255,255,255,.7)', 'border:0',
+      'padding:0 2px', 'font:14px/1 sans-serif', 'cursor:pointer'
+    ].join(';');
+    closeBtn.addEventListener('click', () => {
+      statusDismissed = true;
+      hideDisconnected();
+    });
+
+    el.appendChild(dot);
+    el.appendChild(label);
+    el.appendChild(retryBtn);
+    el.appendChild(closeBtn);
+    document.body.appendChild(el);
+  }
+
+  function hideDisconnected() {
+    const el = document.getElementById('mdopen-status');
+    if (el) el.remove();
+  }
+
+  function clearTimers() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (badgeTimer) {
+      clearTimeout(badgeTimer);
+      badgeTimer = null;
+    }
   }
 
   function syncHeadStyles(newDoc) {
@@ -140,12 +223,13 @@ CLIENT_SCRIPT = r"""<script id="mdopen-watch">
     }
   }
 
-  async function applyUpdate(targetVersion) {
+  async function applyUpdate(targetVersion, targetGen) {
     if (inFlight) {
-      pendingVersion = Math.max(pendingVersion, targetVersion);
+      pendingTarget = { version: targetVersion, gen: targetGen || serverGen };
       return;
     }
     inFlight = true;
+    const genChanged = Boolean(targetGen && targetGen !== serverGen);
     try {
       const res = await fetch(docBase + '?raw=1&v=' + targetVersion, { cache: 'no-store' });
       if (!res.ok) return;
@@ -162,19 +246,23 @@ CLIENT_SCRIPT = r"""<script id="mdopen-watch">
       syncToc(newDoc);
       patchMain(newDoc);
       clearError();
+      if (genChanged) refreshAssets(null);
 
       if (window.scrollX !== scrollX || window.scrollY !== scrollY) {
         window.scrollTo(scrollX, scrollY);
       }
       version = targetVersion;
+      if (targetGen) serverGen = targetGen;
     } catch (_) {
       // Transient fetch error; next SSE event or reconnect will resync.
     } finally {
       inFlight = false;
-      if (pendingVersion > version) {
-        const next = pendingVersion;
-        pendingVersion = 0;
-        applyUpdate(next);
+      if (pendingTarget) {
+        const next = pendingTarget;
+        pendingTarget = null;
+        if (next.gen !== serverGen || next.version > version) {
+          applyUpdate(next.version, next.gen);
+        }
       }
     }
   }
@@ -190,25 +278,126 @@ CLIENT_SCRIPT = r"""<script id="mdopen-watch">
     });
   }
 
-  const es = new EventSource(docBase + '_events');
-  es.addEventListener('reload', (ev) => {
-    const data = JSON.parse(ev.data);
-    if (data.version > version) applyUpdate(data.version);
-    else if (data.error) showError(data.error);
-    else clearError();
+  function scheduleReconnect() {
+    if (unloading || document.hidden || retryTimer) return;
+    const delay = retryDelay;
+    retryDelay = Math.min(retryDelay * 2, 15000);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!unloading && !document.hidden) connect();
+    }, delay);
+  }
+
+  function connect() {
+    if (unloading) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (es) {
+      try { es.close(); } catch (_) {}
+      es = null;
+    }
+    const next = new EventSource(docBase + '_events');
+    es = next;
+
+    next.onopen = () => {
+      if (es !== next) return;
+      connected = true;
+      retryDelay = 2000;
+      if (badgeTimer) {
+        clearTimeout(badgeTimer);
+        badgeTimer = null;
+      }
+      statusDismissed = false;
+      hideDisconnected();
+    };
+
+    next.addEventListener('reload', (ev) => {
+      const data = JSON.parse(ev.data);
+      const gen = data.gen || serverGen;
+      if (data.version > 0 && (gen !== serverGen || data.version > version)) {
+        applyUpdate(data.version, gen);
+      } else if (data.error) {
+        showError(data.error);
+      } else {
+        clearError();
+      }
+    });
+
+    next.addEventListener('asset', (ev) => {
+      const data = JSON.parse(ev.data);
+      refreshAssets(data.assets);
+    });
+
+    next.addEventListener('error_msg', (ev) => {
+      const data = JSON.parse(ev.data);
+      if (data.error) showError(data.error);
+      else clearError();
+    });
+
+    next.onerror = () => {
+      if (es !== next || unloading) return;
+      connected = false;
+      if (!badgeTimer && !statusDismissed) {
+        badgeTimer = setTimeout(() => {
+          badgeTimer = null;
+          if (!connected && !unloading && !statusDismissed) showDisconnected();
+        }, 2500);
+      }
+      if (next.readyState === EventSource.CLOSED) {
+        es = null;
+        scheduleReconnect();
+      }
+    };
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      hiddenAt = Date.now();
+    } else {
+      const slept = hiddenAt > 0 && (Date.now() - hiddenAt) > 30000;
+      hiddenAt = 0;
+      if (!connected || !es || es.readyState !== EventSource.OPEN || slept) {
+        retryDelay = 2000;
+        connect();
+      }
+    }
   });
-  es.addEventListener('asset', (ev) => {
-    const data = JSON.parse(ev.data);
-    refreshAssets(data.assets);
+
+  window.addEventListener('pageshow', (ev) => {
+    unloading = false;
+    if (ev.persisted || !connected || !es || es.readyState !== EventSource.OPEN) {
+      retryDelay = 2000;
+      connect();
+    }
   });
-  es.addEventListener('error_msg', (ev) => {
-    const data = JSON.parse(ev.data);
-    if (data.error) showError(data.error);
-    else clearError();
+
+  window.addEventListener('online', () => {
+    if (!connected) {
+      retryDelay = 2000;
+      connect();
+    }
   });
+
+  window.addEventListener('pagehide', () => {
+    unloading = true;
+    clearTimers();
+    if (es) {
+      try { es.close(); } catch (_) {}
+      es = null;
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    unloading = true;
+    clearTimers();
+  });
+
+  connect();
 })();
 </script>
-<style id="mdopen-watch-print">@media print { #mdopen-error { display: none !important; } }</style>"""
+<style id="mdopen-watch-print">@media print { #mdopen-error, #mdopen-status { display: none !important; } }</style>"""
 
 
 def get_runtime_dir():
@@ -228,6 +417,99 @@ def get_runtime_dir():
     except OSError:
         pass
     return path
+
+
+def get_persist_dir():
+    override = os.environ.get("MDOPEN_STATE_DIR")
+    if override:
+        candidates = [override]
+    elif os.environ.get("MDOPEN_RUNTIME_DIR"):
+        # Keep isolated runs/tests self-contained inside MDOPEN_RUNTIME_DIR
+        candidates = [os.environ["MDOPEN_RUNTIME_DIR"]]
+    else:
+        candidates = []
+        xdg_state = os.environ.get("XDG_STATE_HOME")
+        if xdg_state:
+            candidates.append(os.path.join(xdg_state, "mdopen"))
+        else:
+            home = os.path.expanduser("~")
+            if home and home != "~":
+                candidates.append(os.path.join(home, ".local", "state", "mdopen"))
+        candidates.append(get_runtime_dir())
+
+    for path in candidates:
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+            if os.access(path, os.W_OK):
+                return path
+        except OSError:
+            continue
+    return get_runtime_dir()
+
+
+def parse_idle_timeout(raw):
+    if raw is None:
+        return DEFAULT_IDLE_TIMEOUT
+    val = str(raw).strip().lower()
+    if not val:
+        return DEFAULT_IDLE_TIMEOUT
+    if val in ("0", "off", "none", "never", "false", "inf", "infinity"):
+        return 0.0
+    num = float(val)
+    if num <= 0:
+        return 0.0
+    return num
+
+
+def get_preferred_port():
+    raw = os.environ.get("MDOPEN_WATCH_PORT")
+    if raw is not None and raw.strip() != "":
+        port = int(raw.strip())
+        if port < 0 or port > 65535:
+            raise ValueError("MDOPEN_WATCH_PORT must be between 0 and 65535")
+        return port
+    return DEFAULT_PORT_BASE + (os.getuid() % DEFAULT_PORT_SPAN)
+
+
+def load_or_create_doc_secret(persist_dir):
+    secret_file = os.path.join(persist_dir, "secret")
+    try:
+        with open(secret_file, "r", encoding="utf-8") as f:
+            existing = f.read().strip()
+        if len(existing) >= 16:
+            return existing
+    except OSError:
+        pass
+
+    new_secret = secrets.token_hex(32)
+    try:
+        fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(new_secret + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            try:
+                os.unlink(secret_file)
+            except OSError:
+                pass
+            raise
+        return new_secret
+    except FileExistsError:
+        try:
+            with open(secret_file, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if len(existing) >= 16:
+                return existing
+        except OSError:
+            pass
+        write_text_atomic(secret_file, new_secret + "\n")
+        return new_secret
 
 
 def script_fingerprint():
@@ -347,7 +629,7 @@ class SSEClient:
 class WatchedDoc:
     """State and rendering cache for one watched Markdown document."""
 
-    def __init__(self, doc_id, src, cwd, data_dir, no_toc, pandoc_args):
+    def __init__(self, doc_id, src, cwd, data_dir, no_toc, pandoc_args, had_client=False, last_seen=None):
         self.doc_id = doc_id
         self.src = src
         self.src_dir = os.path.dirname(src) or "/"
@@ -367,9 +649,10 @@ class WatchedDoc:
         self.last_hash = None
         self.asset_stats = {}  # rel_path -> stat_sig
         self.clients = set()
-        self.had_client = False
+        self.had_client = bool(had_client)
         self.last_registered = time.monotonic()
         self.last_activity = self.last_registered
+        self.last_seen = time.time() if last_seen is None else float(last_seen)
         self.render_count = 0
 
     def _compute_asset_roots(self):
@@ -461,7 +744,10 @@ class WatchedDoc:
         with self.render_lock:
             st = stat_sig(self.src)
             if st is None:
-                return (False, False, "file not found: %s" % self.src)
+                err = "file not found: %s" % self.src
+                with self.lock:
+                    self.last_error = err
+                return (False, False, err)
             with self.lock:
                 if not force and self.version > 0 and st == self.last_stat:
                     return (True, False, None)
@@ -536,7 +822,7 @@ class WatchedDoc:
                 self.asset_stats.update(updates)
         return changed
 
-    def rendered_page(self, raw=False):
+    def rendered_page(self, raw=False, server_gen=""):
         with self.lock:
             body = self.raw_html
             ver = self.version
@@ -547,6 +833,7 @@ class WatchedDoc:
             CLIENT_SCRIPT
             .replace("__DOC_BASE__", doc_base)
             .replace("__VERSION__", str(ver))
+            .replace("__SERVER_GEN__", json.dumps(server_gen))
         )
         idx = body.rfind("</body>")
         if idx != -1:
@@ -557,13 +844,17 @@ class WatchedDoc:
 class ServerState:
     """Shared registry of watched documents, CSS cache, and file watcher."""
 
-    def __init__(self, data_dir, state_dir, token, idle_timeout, version):
+    def __init__(self, data_dir, state_dir, persist_dir, token, doc_secret, idle_timeout, version):
         self.data_dir = data_dir
         self.state_dir = state_dir
+        self.persist_dir = persist_dir
         self.token = token
+        self.doc_secret = doc_secret
+        self.server_gen = secrets.token_hex(6)
         self.idle_timeout = idle_timeout
         self.version = version
         self.fingerprint = script_fingerprint()
+        self.registry_file = os.path.join(self.persist_dir, "registry.json")
 
         self.lock = threading.Lock()
         self.docs = {}       # doc_id -> WatchedDoc
@@ -592,26 +883,128 @@ class ServerState:
             self._css_stat = st
         return self._css_bytes, self._css_etag
 
+    @staticmethod
+    def _spec_key(real_src, no_toc, pandoc_args):
+        return (real_src, bool(no_toc), tuple(pandoc_args))
+
+    def _compute_doc_id(self, spec_key):
+        raw_key = json.dumps(list(spec_key), separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(self.doc_secret.encode("ascii") + b":" + raw_key).hexdigest()[:12]
+
+    def load_registry(self):
+        data = read_state(self.registry_file)
+        if not isinstance(data, dict):
+            return
+        entries = data.get("docs")
+        if not isinstance(entries, list):
+            return
+        pruned = False
+        loaded = 0
+        with self.lock:
+            for entry in entries:
+                if loaded >= MAX_REGISTRY_DOCS:
+                    pruned = True
+                    break
+                if not isinstance(entry, dict):
+                    pruned = True
+                    continue
+                doc_id = entry.get("id")
+                src = entry.get("src")
+                if not isinstance(doc_id, str) or not doc_id or not isinstance(src, str) or not os.path.isfile(src):
+                    pruned = True
+                    continue
+                real_src = os.path.realpath(src)
+                no_toc = bool(entry.get("no_toc", False))
+                raw_args = entry.get("pandoc_args")
+                pandoc_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+                cwd = entry.get("cwd")
+                if not isinstance(cwd, str) or not cwd:
+                    cwd = os.path.dirname(real_src) or "/"
+                data_dir = entry.get("data_dir")
+                if not isinstance(data_dir, str) or not os.path.isfile(os.path.join(data_dir, "doc.yaml")):
+                    data_dir = self.data_dir
+                try:
+                    last_seen = float(entry.get("last_seen", 0.0))
+                except (TypeError, ValueError):
+                    last_seen = 0.0
+
+                spec_key = self._spec_key(real_src, no_toc, pandoc_args)
+                if doc_id in self.docs or spec_key in self.spec_to_id:
+                    pruned = True
+                    continue
+                doc = WatchedDoc(
+                    doc_id,
+                    real_src,
+                    cwd,
+                    data_dir,
+                    no_toc,
+                    pandoc_args,
+                    had_client=True,
+                    last_seen=last_seen,
+                )
+                self.docs[doc_id] = doc
+                self.spec_to_id[spec_key] = doc_id
+                loaded += 1
+        if pruned:
+            self.save_registry()
+
+    def save_registry(self):
+        with self.lock:
+            docs_list = sorted(self.docs.values(), key=lambda d: d.last_seen, reverse=True)[:MAX_REGISTRY_DOCS]
+            payload = {
+                "version": 1,
+                "docs": [
+                    {
+                        "id": d.doc_id,
+                        "src": d.src,
+                        "cwd": d.cwd,
+                        "data_dir": d.data_dir,
+                        "no_toc": d.no_toc,
+                        "pandoc_args": d.pandoc_args,
+                        "last_seen": d.last_seen,
+                    }
+                    for d in docs_list
+                ],
+            }
+        try:
+            write_state_atomic(self.registry_file, payload)
+        except OSError:
+            pass
+
     def register_doc(self, src, cwd, data_dir, no_toc, pandoc_args):
         real_src = os.path.realpath(src)
-        spec_key = (real_src, bool(no_toc), tuple(pandoc_args), os.path.realpath(data_dir))
+        spec_key = self._spec_key(real_src, no_toc, pandoc_args)
+        now_mono = time.monotonic()
+        now_wall = time.time()
         with self.lock:
             existing_id = self.spec_to_id.get(spec_key)
             if existing_id and existing_id in self.docs:
                 doc = self.docs[existing_id]
-                doc.last_registered = time.monotonic()
+                doc.data_dir = data_dir
+                doc.cwd = cwd
+                doc.asset_roots = doc._compute_asset_roots()
+                doc.last_registered = now_mono
+                doc.last_seen = now_wall
                 if len(doc.clients) == 0:
                     doc.had_client = False
-                self.last_active_time = doc.last_registered
+                self.last_active_time = now_mono
                 self.watch_wake.notify_all()
             else:
-                # Deterministic per-server-instance ID (unguessable via server token)
-                raw_key = json.dumps(list(spec_key), separators=(",", ":")).encode("utf-8")
-                doc_id = hashlib.sha256(self.token.encode("ascii") + b":" + raw_key).hexdigest()[:12]
-                doc = WatchedDoc(doc_id, real_src, cwd, data_dir, bool(no_toc), pandoc_args)
+                # Deterministic across restarts via persistent per-user secret
+                doc_id = self._compute_doc_id(spec_key)
+                doc = WatchedDoc(
+                    doc_id,
+                    real_src,
+                    cwd,
+                    data_dir,
+                    bool(no_toc),
+                    pandoc_args,
+                    had_client=False,
+                    last_seen=now_wall,
+                )
                 self.docs[doc_id] = doc
                 self.spec_to_id[spec_key] = doc_id
-                self.last_active_time = time.monotonic()
+                self.last_active_time = now_mono
                 self.watch_wake.notify_all()
 
         ok, _changed, info = doc.render(force=False)
@@ -622,6 +1015,7 @@ class ServerState:
                     del self.docs[doc.doc_id]
                     self.spec_to_id.pop(spec_key, None)
             return None, info
+        self.save_registry()
         return doc, None
 
     def get_doc(self, doc_id):
@@ -652,8 +1046,11 @@ class ServerState:
         return {
             "pid": os.getpid(),
             "port": self.port,
+            "gen": self.server_gen,
             "version": self.version,
+            "idle_timeout": self.idle_timeout,
             "data_dir": self.data_dir,
+            "persist_dir": self.persist_dir,
             "docs": docs_info,
         }
 
@@ -669,15 +1066,38 @@ class ServerState:
 
     def watcher_loop(self):
         pending_rebuild = {}  # doc_id -> earliest_trigger_time
-        initial_grace = min(INITIAL_WATCH_GRACE, self.idle_timeout)
+        initial_grace = (
+            INITIAL_WATCH_GRACE
+            if self.idle_timeout <= 0
+            else min(INITIAL_WATCH_GRACE, self.idle_timeout)
+        )
+        prev_mono = time.monotonic()
+        prev_wall = time.time()
         while not self.stop_event.is_set():
             now = time.monotonic()
+            wall = time.time()
+            wall_delta = wall - prev_wall
+            mono_delta = now - prev_mono
+            prev_mono = now
+            prev_wall = wall
+            woke_from_sleep = (
+                (wall_delta - mono_delta) > SLEEP_JUMP_THRESHOLD
+                or mono_delta > SLEEP_JUMP_THRESHOLD
+            )
+
             with self.lock:
+                if self.stop_event.is_set():
+                    break
+                if woke_from_sleep:
+                    self.last_active_time = now
                 all_docs = list(self.docs.values())
                 active_docs = [d for d in all_docs if d.is_actively_watched(now, initial_grace)]
                 if active_docs:
                     self.last_active_time = now
                 else:
+                    if self.idle_timeout <= 0:
+                        self.watch_wake.wait()
+                        continue
                     idle_for = now - self.last_active_time
                     remaining = self.idle_timeout - idle_for
                     if remaining <= 0:
@@ -711,7 +1131,7 @@ class ServerState:
                     continue
                 ok, changed, info = doc.render(force=False)
                 if ok and changed:
-                    doc.broadcast("reload", {"version": info})
+                    doc.broadcast("reload", {"gen": self.server_gen, "version": info})
                 elif not ok:
                     doc.broadcast("error_msg", {"error": info})
 
@@ -721,7 +1141,7 @@ class ServerState:
             self.request_shutdown()
 
 
-def _create_http_server(state):
+def _create_http_server(state, preferred_port=0):
     import http.server
     import mimetypes
     import select
@@ -846,10 +1266,22 @@ def _create_http_server(state):
                     return
 
                 if sub == "":
-                    # Refresh if file changed while no tabs were connected
-                    doc.render(force=False)
+                    # Refresh if file changed while no tabs were connected (or lazy-load)
+                    ok, _changed, info = doc.render(force=False)
+                    if not ok and doc.version == 0:
+                        status = 404 if (isinstance(info, str) and info.startswith("file not found:")) else 500
+                        self._send_bytes(
+                            status,
+                            "text/plain; charset=utf-8",
+                            ("mdopen: %s\n" % info).encode("utf-8"),
+                        )
+                        return
+                    doc.last_seen = time.time()
                     raw_mode = query.get("raw", ["0"])[0] == "1"
-                    page_html, ver = doc.rendered_page(raw=raw_mode)
+                    page_html, ver = doc.rendered_page(
+                        raw=raw_mode,
+                        server_gen=self.server.state.server_gen,
+                    )
                     self._send_bytes(
                         200,
                         "text/html; charset=utf-8",
@@ -925,6 +1357,11 @@ def _create_http_server(state):
                 self._send_json(200, {"ok": True, "id": doc.doc_id, "url": url, "version": doc.version})
                 return
 
+            if path == "/api/wake":
+                self.server.state.notify_client_change()
+                self._send_json(200, {"ok": True, "port": self.server.state.port})
+                return
+
             if path == "/api/stop":
                 self._send_json(200, {"ok": True})
                 self.server.state.request_shutdown()
@@ -942,13 +1379,19 @@ def _create_http_server(state):
 
             client = SSEClient()
             doc.add_client(client)
+            doc.last_seen = time.time()
             self.server.state.notify_client_change()
 
-            # Sync client immediately on (re)connect in case doc changed
+            # Ensure lazy-loaded or externally modified docs are up to date on (re)connect
+            doc.render(force=False)
             with doc.lock:
                 init_ver = doc.version
                 init_err = doc.last_error
-            client.push("reload", {"version": init_ver, "error": init_err})
+            client.push("reload", {
+                "gen": self.server.state.server_gen,
+                "version": init_ver,
+                "error": init_err,
+            })
 
             sock = self.connection
             try:
@@ -984,24 +1427,33 @@ def _create_http_server(state):
                 self.server.state.notify_client_change()
                 self.close_connection = True
 
+    if preferred_port > 0:
+        try:
+            return WatchHTTPServer(("127.0.0.1", preferred_port), WatchHandler, state)
+        except OSError:
+            pass
     return WatchHTTPServer(("127.0.0.1", 0), WatchHandler, state)
 
 
-def write_state_atomic(state_file, info):
-    tmp = "%s.%d.tmp" % (state_file, os.getpid())
+def write_text_atomic(path, text):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(info, f)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, state_file)
+        os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def write_state_atomic(state_file, info):
+    write_text_atomic(state_file, json.dumps(info))
 
 
 def read_state(state_file):
@@ -1092,7 +1544,7 @@ def stop_existing_daemon(state_dir):
     return stopped
 
 
-def ensure_daemon(state_dir, data_dir, version):
+def ensure_daemon(state_dir, persist_dir, data_dir, version):
     state_file = os.path.join(state_dir, "server.json")
     # Fast path: reuse running server without acquiring lock
     info = read_state(state_file)
@@ -1111,16 +1563,19 @@ def ensure_daemon(state_dir, data_dir, version):
             if info and info.get("pid"):
                 stop_existing_daemon(state_dir)
 
-            idle_timeout = float(os.environ.get("MDOPEN_WATCH_IDLE", str(DEFAULT_IDLE_TIMEOUT)))
+            idle_timeout = parse_idle_timeout(os.environ.get("MDOPEN_WATCH_IDLE"))
+            preferred_port = get_preferred_port()
             cmd = [
                 sys.executable,
                 "-B",
                 os.path.abspath(__file__),
                 "--daemon",
                 "--state-dir", state_dir,
+                "--persist-dir", persist_dir,
                 "--data-dir", data_dir,
                 "--version", version,
                 "--idle-timeout", str(idle_timeout),
+                "--port", str(preferred_port),
             ]
             log_file = os.path.join(state_dir, "server.log")
             log_fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1176,15 +1631,20 @@ def run_daemon(args):
     global threading
     import threading
     state_file = os.path.join(args.state_dir, "server.json")
+    persist_dir = args.persist_dir or get_persist_dir()
     token = secrets.token_hex(32)
+    doc_secret = load_or_create_doc_secret(persist_dir)
     state = ServerState(
         data_dir=args.data_dir,
         state_dir=args.state_dir,
+        persist_dir=persist_dir,
         token=token,
+        doc_secret=doc_secret,
         idle_timeout=args.idle_timeout,
         version=args.version,
     )
-    httpd = _create_http_server(state)
+    state.load_registry()
+    httpd = _create_http_server(state, preferred_port=args.port)
     state.httpd = httpd
     state.port = httpd.server_address[1]
 
@@ -1223,12 +1683,15 @@ def run_daemon(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--start", action="store_true")
     parser.add_argument("--stop", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--persist-dir", default=None)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--version", default="dev")
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT)
+    parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--src", default=None)
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--no-toc", action="store_true")
@@ -1245,9 +1708,26 @@ def main(argv=None):
 
     args = parser.parse_args(own_argv)
     state_dir = args.state_dir or get_runtime_dir()
+    persist_dir = args.persist_dir or get_persist_dir()
 
     if args.daemon:
         run_daemon(args)
+        return 0
+
+    if args.start:
+        if not args.data_dir:
+            sys.stderr.write("mdopen: internal error: --data-dir is required for --start\n")
+            return 2
+        try:
+            info = ensure_daemon(state_dir, persist_dir, args.data_dir, args.version)
+        except Exception as e:
+            sys.stderr.write("mdopen: %s\n" % e)
+            return 1
+        try:
+            http_json("POST", info["port"], "/api/wake", token=info["token"], payload={}, timeout=2.0)
+        except Exception:
+            pass
+        print("http://127.0.0.1:%d/" % info["port"])
         return 0
 
     if args.stop:
@@ -1298,7 +1778,7 @@ def main(argv=None):
 
     if status is None:
         try:
-            info = ensure_daemon(state_dir, args.data_dir, args.version)
+            info = ensure_daemon(state_dir, persist_dir, args.data_dir, args.version)
         except Exception as e:
             sys.stderr.write("mdopen: %s\n" % e)
             return 1

@@ -92,6 +92,7 @@ Passing OUT.html or -o/--output writes to that path without opening (add
 
   -o, --output FILE   write HTML to FILE (use '-' for stdout; implies --no-open)
   -w, --watch         live-reload on file changes via a shared local server
+  -s, --start         start (or restore) the background watch server and exit
       --stop          stop the background watch server and exit
   --open              open the rendered HTML in the browser (default without -o)
   --no-open           write SRC.html next to source without opening (with -w: print URL only)
@@ -109,6 +110,7 @@ EOF
 open_mode=auto
 no_toc=0
 watch_mode=0
+start_server=0
 stop_server=0
 have_out=0
 out_arg=
@@ -120,6 +122,7 @@ while [ $# -gt 0 ]; do
     --no-open) open_mode=0; shift ;;
     --no-toc) no_toc=1; shift ;;
     -w|--watch) watch_mode=1; shift ;;
+    -s|--start) start_server=1; shift ;;
     --stop) stop_server=1; shift ;;
     -o|--output)
       [ $# -ge 2 ] || { echo "mdopen: $1 requires an argument" >&2; exit 2; }
@@ -141,6 +144,36 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+
+if [ "$start_server" = 1 ] && [ "$stop_server" = 1 ]; then
+  echo "mdopen: cannot combine --start with --stop" >&2
+  exit 2
+fi
+
+if [ "$start_server" = 1 ]; then
+  if [ $# -gt 0 ]; then
+    echo "mdopen: --start does not accept an input file" >&2
+    exit 2
+  fi
+  if [ "$have_out" = 1 ]; then
+    echo "mdopen: cannot combine --start with -o/--output" >&2
+    exit 2
+  fi
+  command -v python3 >/dev/null 2>&1 || {
+    echo "mdopen: python3 not found — python3 is required for --start" >&2
+    exit 127
+  }
+  if [ ! -f "$DATA_DIR/watch.py" ]; then
+    echo "mdopen: cannot locate watch.py in $DATA_DIR" >&2
+    exit 1
+  fi
+  ver=$(read_version)
+  python3 -B "$DATA_DIR/watch.py" \
+    --start \
+    --data-dir "$DATA_DIR" \
+    --version "$ver"
+  exit 0
+fi
 
 if [ "$stop_server" = 1 ]; then
   if [ $# -gt 0 ]; then

@@ -267,6 +267,18 @@ else
   ok "--stop with input file exits non-zero"
 fi
 
+if "$MDOPEN" --start "$FIXTURES/no-headings.md" >/dev/null 2>&1; then
+  bad "--start with input file should fail"
+else
+  ok "--start with input file exits non-zero"
+fi
+
+if "$MDOPEN" -s --stop >/dev/null 2>&1; then
+  bad "-s combined with --stop should fail"
+else
+  ok "-s combined with --stop exits non-zero"
+fi
+
 # 10b. Watch mode: shared server, hot reload, asset refresh, ETag, and --stop
 if command -v python3 >/dev/null 2>&1; then
   WATCH_DIR="$TMP/watch-docs"
@@ -338,6 +350,8 @@ code, hdrs, body = fetch(url1)
 assert code == 200, f"page status {code}"
 text = body.decode("utf-8")
 assert 'id="mdopen-watch"' in text, "missing watch script"
+assert 'visibilitychange' in text and 'mdopen-status' in text, "missing reconnect/status UI"
+assert 'serverGen' in text, "missing serverGen in watch script"
 assert 'href="/_mdopen/doc.css"' in text, "missing rewritten CSS link"
 assert '<div class="table-wrap" tabindex="0">' in text, "missing table-wrap"
 
@@ -360,9 +374,11 @@ assert code_img_304 == 304, f"expected 304 for image, got {code_img_304}"
 code_trav, _, _ = fetch(url1 + "../server.json")
 assert code_trav == 404, f"path traversal should be 404, got {code_trav}"
 
-# 2. Check render count is still 1 after re-registration (cache hit)
+# 2. Check render count is still 1 after re-registration (cache hit) and default idle timeout
 _, _, st_body = fetch(origin + "/api/status", auth)
 status_info = json.loads(st_body.decode("utf-8"))
+assert status_info["idle_timeout"] == 300.0, f"unexpected default idle_timeout: {status_info['idle_timeout']}"
+assert status_info.get("gen"), "missing server gen in status"
 doc1_id = url1.rstrip("/").split("/")[-1]
 doc_stat = [d for d in status_info["docs"] if d["id"] == doc1_id][0]
 assert doc_stat["renders"] == 1, f"expected 1 render (cached), got {doc_stat['renders']}"
@@ -500,6 +516,153 @@ PY
     ok "watch server auto-exits cleanly after idle timeout"
   else
     bad "watch server did not auto-exit after idle timeout"
+  fi
+
+  # Durable URLs across server restart, lazy restore, port collision fallback,
+  # MDOPEN_WATCH_IDLE=0 (disabled), and sleep/wake jump reset
+  if python3 -B - "$MDOPEN" "$REPO/share/mdopen/watch.py" "$WATCH_DIR/doc1.md" "$WATCH_DIR/doc2.md" "$MDOPEN_RUNTIME_DIR" <<'PY'
+import importlib.util, json, os, socket, subprocess, sys, threading, time, urllib.request
+
+mdopen, watch_py, doc1_path, doc2_path, runtime_dir = sys.argv[1:6]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def fetch(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with opener.open(req, timeout=5) as r:
+        return r.status, dict(r.headers), r.read()
+
+def pick_free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+# 1. Durable port + doc_id + lazy restore across --stop and restart
+port = pick_free_port()
+env = dict(os.environ, MDOPEN_WATCH_PORT=str(port), MDOPEN_WATCH_IDLE="0")
+url1_before = subprocess.check_output([mdopen, "-w", "--no-open", doc1_path], env=env, text=True).strip()
+assert url1_before.startswith(f"http://127.0.0.1:{port}/doc/"), f"expected preferred port {port}, got {url1_before}"
+
+with open(os.path.join(runtime_dir, "server.json"), "r", encoding="utf-8") as f:
+    st1 = json.load(f)
+_, _, sb1 = fetch(f"http://127.0.0.1:{port}/api/status", {"Authorization": "Bearer " + st1["token"]})
+status1 = json.loads(sb1.decode("utf-8"))
+assert status1["idle_timeout"] == 0.0, f"MDOPEN_WATCH_IDLE=0 should disable idle exit, got {status1['idle_timeout']}"
+gen1 = status1["gen"]
+
+# Verify server stays alive with MDOPEN_WATCH_IDLE=0
+time.sleep(0.4)
+assert os.path.exists(os.path.join(runtime_dir, "server.json")), "MDOPEN_WATCH_IDLE=0 exited unexpectedly"
+
+# Stop server and modify doc1 while server is down
+subprocess.check_call([mdopen, "--stop"], env=env)
+assert not os.path.exists(os.path.join(runtime_dir, "server.json"))
+assert os.path.exists(os.path.join(runtime_dir, "secret")), "persistent doc secret missing"
+assert os.path.exists(os.path.join(runtime_dir, "registry.json")), "persistent registry.json missing"
+
+with open(doc1_path, "a", encoding="utf-8") as f:
+    f.write("\n\n## Edited While Stopped\n\nRecovered lazily after restart.\n")
+
+# Restart server without a file arg via -s / --start
+origin_started = subprocess.check_output([mdopen, "-s"], env=env, text=True).strip()
+assert origin_started == f"http://127.0.0.1:{port}/", f"-s did not reuse port {port}: {origin_started}"
+origin_started2 = subprocess.check_output([mdopen, "--start"], env=env, text=True).strip()
+assert origin_started2 == origin_started, f"--start did not reuse running server: {origin_started2}"
+
+with open(os.path.join(runtime_dir, "server.json"), "r", encoding="utf-8") as f:
+    st2 = json.load(f)
+auth2 = {"Authorization": "Bearer " + st2["token"]}
+_, _, sb2 = fetch(f"http://127.0.0.1:{port}/api/status", auth2)
+status2 = json.loads(sb2.decode("utf-8"))
+gen2 = status2["gen"]
+assert gen2 != gen1, "restarted server should have a new generation id"
+
+doc1_id = url1_before.rstrip("/").split("/")[-1]
+restored = [d for d in status2["docs"] if d["id"] == doc1_id]
+assert len(restored) == 1, f"doc1 not restored from registry: {status2['docs']}"
+assert restored[0]["renders"] == 0, f"restored doc should be lazy (0 renders), got {restored[0]['renders']}"
+
+# Old tab SSE reconnect directly triggers lazy render & pushes new gen
+events = []
+req = urllib.request.Request(url1_before + "_events")
+with opener.open(req, timeout=5) as resp:
+    ev_name = None
+    for raw_line in resp:
+        line = raw_line.decode("utf-8").rstrip("\r\n")
+        if line.startswith("event: "):
+            ev_name = line[7:]
+        elif line.startswith("data: "):
+            events.append((ev_name, json.loads(line[6:])))
+            break
+assert events and events[0][0] == "reload", f"expected reload event on restored SSE, got {events}"
+assert events[0][1]["gen"] == gen2 and events[0][1]["version"] == 1, f"unexpected SSE payload: {events[0]}"
+
+# Old tab URL serves the updated content edited while server was stopped
+code, _, body = fetch(url1_before)
+assert code == 200 and b"Edited While Stopped" in body, "restored doc missing edits made while stopped"
+
+# Re-registering doc1 returns the exact same URL
+url1_re = subprocess.check_output([mdopen, "-w", "--no-open", doc1_path], env=env, text=True).strip()
+assert url1_re == url1_before, f"expected durable URL {url1_before}, got {url1_re}"
+
+subprocess.check_call([mdopen, "--stop"], env=env)
+
+# 2. Port collision falls back cleanly to an ephemeral port
+blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+blocker.bind(("127.0.0.1", 0))
+blocker.listen(1)
+busy_port = blocker.getsockname()[1]
+try:
+    env_busy = dict(os.environ, MDOPEN_WATCH_PORT=str(busy_port))
+    url_fb = subprocess.check_output([mdopen, "-w", "--no-open", doc2_path], env=env_busy, text=True).strip()
+    fb_port = int(url_fb.split(":")[2].split("/")[0])
+    assert fb_port != busy_port and fb_port > 0, f"expected ephemeral fallback, got {url_fb}"
+finally:
+    subprocess.check_call([mdopen, "--stop"], env=os.environ)
+    blocker.close()
+
+# 3. Sleep/wake wall-clock jump resets idle timer instead of expiring immediately
+spec = importlib.util.spec_from_file_location("mdopen_watch", watch_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.threading = threading
+
+assert mod.parse_idle_timeout(None) == mod.DEFAULT_IDLE_TIMEOUT == 300.0
+assert mod.parse_idle_timeout("0") == 0.0
+assert mod.parse_idle_timeout("never") == 0.0
+assert mod.parse_idle_timeout("12.5") == 12.5
+
+# Simulate a 3600s wall-clock sleep jump while idle_timeout=0.3s
+fake_wall = [1000.0]
+orig_time = mod.time.time
+mod.time.time = lambda: fake_wall[0]
+try:
+    s = mod.ServerState(
+        data_dir=os.path.dirname(watch_py),
+        state_dir=runtime_dir,
+        persist_dir=runtime_dir,
+        token="t",
+        doc_secret="s" * 32,
+        idle_timeout=0.35,
+        version="test",
+    )
+    t = threading.Thread(target=s.watcher_loop, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    # Simulate laptop waking after 1 hour: last_active_time should reset
+    fake_wall[0] += 3600.0
+    time.sleep(0.2)
+    assert not s.stop_event.is_set(), "server should stay alive across sleep/wake jump"
+    s.request_shutdown()
+    t.join(timeout=2.0)
+finally:
+    mod.time.time = orig_time
+PY
+  then
+    ok "durable URLs, lazy restore, port fallback, MDOPEN_WATCH_IDLE=0, and sleep/wake reset work"
+  else
+    bad "durable URL / sleep-wake verification failed"
   fi
 fi
 
