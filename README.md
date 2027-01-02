@@ -42,8 +42,8 @@ Download `mdopen-<version>.tar.gz` from
 [Releases](https://github.com/tangentyh/mdopen/releases), unpack, and install:
 
 ```sh
-tar xzf mdopen-1.1.0.tar.gz
-cd mdopen-1.1.0
+tar xzf mdopen-1.2.0.tar.gz
+cd mdopen-1.2.0
 make install                 # installs to /usr/local by default
 # or: make install PREFIX="$HOME/.local"
 ```
